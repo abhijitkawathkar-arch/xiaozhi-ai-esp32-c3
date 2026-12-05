@@ -86,20 +86,23 @@ private:
         // Touch and release to toggle conversation
         // ========================================
 
-        touch_button_.OnClick([this]() {
+touch_button_.OnClick([this]() {
+    auto& app = Application::GetInstance();
+    auto state = app.GetDeviceState();
 
-            auto& app = Application::GetInstance();
-            auto state = app.GetDeviceState();
+    if (state == kDeviceStateIdle ||
+        state == kDeviceStateSpeaking) {
 
-            ESP_LOGI(TAG, "Touch sensor activated");
+        ESP_LOGI(TAG, "Touch: Start listening");
+        app.StartListening();
 
-            if (state == kDeviceStateIdle ||
-                state == kDeviceStateListening ||
-                state == kDeviceStateSpeaking) {
+    } else if (state == kDeviceStateListening) {
 
-                app.ToggleChatState();
-            }
-        });
+        ESP_LOGI(TAG, "Touch: Stop listening");
+        app.StopListening();
+    }
+});
+
 
         // ========================================
         // Original BOOT button
