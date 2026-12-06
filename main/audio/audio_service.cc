@@ -1,4 +1,5 @@
 #include "audio_service.h"
+#include "../buddy_activity.h"
 #include <esp_log.h>
 #include <cstring>
 
@@ -50,6 +51,7 @@ void AudioService::Initialize(AudioCodec* codec) {
 #endif
 
     audio_processor_->OnOutput([this](std::vector<int16_t>&& data) {
+        BuddyActivity::Input(data.data(), data.size());
         PushTaskToEncodeQueue(kAudioTaskTypeEncodeToSendQueue, std::move(data));
     });
 
@@ -274,6 +276,7 @@ void AudioService::AudioOutputTask() {
             esp_timer_start_periodic(audio_power_timer_, AUDIO_POWER_CHECK_INTERVAL_MS * 1000);
             codec_->EnableOutput(true);
         }
+        BuddyActivity::Output(task->pcm.data(), task->pcm.size());
         codec_->OutputData(task->pcm);
 
         /* Update the last output time */

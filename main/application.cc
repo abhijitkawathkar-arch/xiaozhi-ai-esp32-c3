@@ -1,4 +1,5 @@
 #include "application.h"
+#include "buddy_activity.h"
 #include "board.h"
 #include "display.h"
 #include "system_info.h"
@@ -245,6 +246,14 @@ void Application::Run() {
 
         if (bits & MAIN_EVENT_CLOCK_TICK) {
             clock_ticks_++;
+            // Close only automatic listening sessions; manual BOOT is unchanged.
+            if (GetDeviceState() == kDeviceStateListening &&
+                listening_mode_ == kListeningModeAutoStop && BuddyActivity::TimedOut()) {
+                BuddyActivity::ListenState(false);
+                ESP_LOGI(TAG, "Buddy quiet timeout: %d seconds; closing automatic conversation",
+                         BuddyActivity::timeout_seconds.load());
+                HandleToggleChatEvent();
+            }
             auto display = Board::GetInstance().GetDisplay();
             display->UpdateStatusBar();
         
@@ -548,6 +557,9 @@ void Application::InitializeProtocol() {
             if (cJSON_IsString(text)) {
                 ESP_LOGI(TAG, ">> %s", text->valuestring);
                 Schedule([this, display, message = std::string(text->valuestring)]() {
+                    if (GetDeviceState() == kDeviceStateListening) {
+                        BuddyActivity::last_sound.store(BuddyActivity::Now());
+                    }
                     display->SetChatMessage("user", message.c_str());
                 });
             }
@@ -555,6 +567,8 @@ void Application::InitializeProtocol() {
             auto emotion = cJSON_GetObjectItem(root, "emotion");
             if (cJSON_IsString(emotion)) {
                 Schedule([this, display, emotion_str = std::string(emotion->valuestring)]() {
+                    BuddyActivity::SetEmotion(emotion_str.c_str());
+                    ESP_LOGI(TAG, "Buddy cloud emotion: %s", emotion_str.c_str());
                     display->SetEmotion(emotion_str.c_str());
                 });
             }
@@ -796,6 +810,8 @@ void Application::HandleWakeWordDetectedEvent() {
 
 void Application::HandleStateChangedEvent() {
     DeviceState new_state = state_machine_.GetState();
+    BuddyActivity::ListenState(new_state == kDeviceStateListening);
+    if (new_state == kDeviceStateIdle) BuddyActivity::emotion.store(0);
     clock_ticks_ = 0;
 
     auto& board = Board::GetInstance();
