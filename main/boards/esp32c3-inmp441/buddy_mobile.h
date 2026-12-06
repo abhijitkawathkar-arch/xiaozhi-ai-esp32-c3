@@ -85,8 +85,15 @@ static void eye_style(lv_obj_t* obj, lv_color_t color) {
     lv_obj_set_style_bg_opa(obj,LV_OPA_COVER,0);
     lv_obj_remove_flag(obj,LV_OBJ_FLAG_SCROLLABLE);
 }
-static void show(lv_obj_t* o,bool yes) {
-    if(!o)return; if(yes)lv_obj_remove_flag(o,LV_OBJ_FLAG_HIDDEN);else lv_obj_add_flag(o,LV_OBJ_FLAG_HIDDEN);
+static void show(lv_obj_t* o, bool yes) {
+    if (!o) {
+        return;
+    }
+    if (yes) {
+        lv_obj_remove_flag(o, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_obj_add_flag(o, LV_OBJ_FLAG_HIDDEN);
+    }
 }
 static void release_photo() {
     if(photo_visible && photo_widget) {
