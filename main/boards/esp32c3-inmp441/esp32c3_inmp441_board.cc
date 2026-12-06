@@ -35,6 +35,7 @@
 #include "application.h"
 #include "button.h"
 #include "config.h"
+#include "buddy_mobile.h"
 
 #include <esp_log.h>
 #include <esp_lcd_panel_io.h>
@@ -190,6 +191,10 @@ public:
         InitializeButtons();
     }
 
+    virtual void StartNetwork() override {
+        WifiBoard::StartNetwork();
+        BuddyMobile::Start();
+    }
     virtual AudioCodec* GetAudioCodec() override {
 
         // Shared I2S bus for microphone and speaker
