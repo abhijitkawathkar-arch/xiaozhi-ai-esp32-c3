@@ -1,4 +1,5 @@
 #include "mqtt_protocol.h"
+#include "../buddy_activity.h"
 #include "board.h"
 #include "application.h"
 #include "settings.h"
@@ -250,11 +251,16 @@ bool MqttProtocol::OpenAudioChannel() {
         uint32_t timestamp = ntohl(*(uint32_t*)&data[8]);
         uint32_t sequence = ntohl(*(uint32_t*)&data[12]);
         if (sequence < remote_sequence_) {
-            ESP_LOGW(TAG, "Received audio packet with old sequence: %lu, expected: %lu", sequence, remote_sequence_);
+            if (BuddyActivity::NoteLate()) ESP_LOGW(TAG, "Received audio packet with old sequence: %lu, expected: %lu", sequence, remote_sequence_);
             return;
         }
         if (sequence != remote_sequence_ + 1) {
-            ESP_LOGW(TAG, "Received audio packet with wrong sequence: %lu, expected: %lu", sequence, remote_sequence_ + 1);
+            // Count forward gaps separately from repeats; rate-limit serial output.
+            if (sequence > remote_sequence_) {
+                if (BuddyActivity::NoteGap(sequence-remote_sequence_-1)) ESP_LOGW(TAG, "Received audio packet with wrong sequence: %lu, expected: %lu", sequence, remote_sequence_ + 1);
+            } else {
+                BuddyActivity::NoteLate();
+            }
         }
 
         size_t decrypted_size = data.size() - aes_nonce_.size();

@@ -246,13 +246,28 @@ void Application::Run() {
 
         if (bits & MAIN_EVENT_CLOCK_TICK) {
             clock_ticks_++;
-            // Close only automatic listening sessions; manual BOOT is unchanged.
-            if (GetDeviceState() == kDeviceStateListening &&
-                listening_mode_ == kListeningModeAutoStop && BuddyActivity::TimedOut()) {
-                BuddyActivity::ListenState(false);
-                ESP_LOGI(TAG, "Buddy quiet timeout: %d seconds; closing automatic conversation",
-                         BuddyActivity::timeout_seconds.load());
-                HandleToggleChatEvent();
+            // Keep manual BOOT and cloud speech endpoint detection unchanged.
+            if (GetDeviceState() == kDeviceStateListening && listening_mode_ == kListeningModeAutoStop) {
+                if (clock_ticks_ % 5 == 0) {
+                    ESP_LOGI(TAG,"Buddy mic=%d noise=%d trigger=%d quiet=%lu ms listen=%lu ms timeout=%d s",
+                        BuddyActivity::MicLevel(), BuddyActivity::noise_floor.load(), BuddyActivity::EffectiveThreshold(),
+                        static_cast<unsigned long>(BuddyActivity::QuietMs()), static_cast<unsigned long>(BuddyActivity::ListenMs()),
+                        BuddyActivity::timeout_seconds.load());
+                }
+                const int reason=BuddyActivity::TimeoutReason();
+                if (reason != 0) {
+                    ESP_LOGI(TAG,"Buddy %s timeout: quiet=%lu ms listen=%lu ms; closing automatic conversation",
+                        reason==1?"quiet":"maximum listening", static_cast<unsigned long>(BuddyActivity::QuietMs()),
+                        static_cast<unsigned long>(BuddyActivity::ListenMs()));
+                    BuddyActivity::ListenState(false);
+                    HandleToggleChatEvent();
+                }
+            }
+            if (clock_ticks_ % 10 == 0) {
+                ESP_LOGI(TAG,"Buddy audio: gaps=%lu missing=%lu late=%lu decode_full=%lu outside_speech=%lu",
+                    static_cast<unsigned long>(BuddyActivity::gap_events.load()), static_cast<unsigned long>(BuddyActivity::gap_frames.load()),
+                    static_cast<unsigned long>(BuddyActivity::late_frames.load()), static_cast<unsigned long>(BuddyActivity::decode_drops.load()),
+                    static_cast<unsigned long>(BuddyActivity::outside_speech.load()));
             }
             auto display = Board::GetInstance().GetDisplay();
             display->UpdateStatusBar();
@@ -502,7 +517,9 @@ void Application::InitializeProtocol() {
     
     protocol_->OnIncomingAudio([this](std::unique_ptr<AudioStreamPacket> packet) {
         if (GetDeviceState() == kDeviceStateSpeaking) {
-            audio_service_.PushPacketToDecodeQueue(std::move(packet));
+            if (!audio_service_.PushPacketToDecodeQueue(std::move(packet))) BuddyActivity::decode_drops.fetch_add(1);
+        } else {
+            BuddyActivity::outside_speech.fetch_add(1);
         }
     });
     

@@ -1,5 +1,5 @@
 #pragma once
-// AI Desk Buddy Smart Edition V3.4 - experimental mobile controls, eyes, Wi-Fi reselection.
+// AI Desk Buddy Smart Edition V3.5 - experimental mobile controls, eyes, Wi-Fi reselection.
 // Add to main/boards/esp32c3-inmp441/; call BuddyMobile::Start()
 // after WifiBoard::StartNetwork(). No GPIO or credential changes.
 #include "application.h"
@@ -89,6 +89,7 @@ static void load_photo() {
 }
 static std::atomic<bool> roaming{false};
 static std::atomic<bool> mdns_ready{false}, express{true}, mdns_enabled{true};
+static std::atomic<bool> performance{false}; // pause HTTP during active conversation, opt-in
 static std::atomic<int> motion{1}; // 0 low motion, 1 expressive
 static lv_obj_t *left_brow=nullptr,*right_brow=nullptr;
 static lv_obj_t *face_layer=nullptr, *left_eye=nullptr, *right_eye=nullptr, *mouth=nullptr;
@@ -132,27 +133,34 @@ static void release_photo() {
         lv_image_cache_drop(&photo_dsc); photo_visible=false;
     }
 }
-static void eye_tick(lv_timer_t*) {
+static void geometry(lv_obj_t* o,int x,int y,int w,int h,int radius){
+    // Avoid unnecessary style invalidation and redraws. LVGL coordinates may lag until layout;
+    // keep per-object last geometry in a fixed, allocation-free table.
+    struct Entry{lv_obj_t* obj;int x,y,w,h,r;};
+    static Entry slots[3]={};
+    for(auto& e:slots){if(e.obj && e.obj!=o)continue;
+        if(!e.obj || e.w!=w || e.h!=h)lv_obj_set_size(o,w,h);
+        if(!e.obj || e.x!=x || e.y!=y)lv_obj_set_pos(o,x,y);
+        if(!e.obj || e.r!=radius)lv_obj_set_style_radius(o,radius,0);
+        e={o,x,y,w,h,radius};return;
+    }
+}
+static void eye_tick(lv_timer_t* timer) {
     const auto state=Application::GetInstance().GetDeviceState();
     const bool idle=state==kDeviceStateIdle;
     const bool listening=state==kDeviceStateListening;
     const bool speaking=state==kDeviceStateSpeaking;
     const bool connecting=state==kDeviceStateConnecting;
     const bool active=listening || speaking || connecting;
+    const uint32_t period=performance.load()?250U:active?125U:150U;
+    static uint32_t prior_period=0;
+    if(period!=prior_period){lv_timer_set_period(timer,period);prior_period=period;}
     static uint32_t idle_since=lv_tick_get();
     static bool was_idle=false;
     const uint32_t ms=lv_tick_get();
     static auto prior_state=state;
-    static uint32_t wait_started=0;
-    static bool wait_pending=false;
-    if (idle && prior_state==kDeviceStateListening) {
-        wait_pending=true;
-        wait_started=ms;
-    }
-    if (!idle || (wait_pending && ms-wait_started>=8000U)) {
-        wait_pending=false;
-    }
-    const bool waiting=idle && wait_pending;
+    // Idle really means idle; do not show a fictitious thinking state after timeout.
+    const bool waiting=false;
     if (prior_state!=state) {
         ESP_LOGI(TAG,"Display state changed: %d -> %d",int(prior_state),int(state));
         prior_state=state;
@@ -229,7 +237,7 @@ static void eye_tick(lv_timer_t*) {
         return;
     }
     // Lightweight animation: smooth gaze, breathing, blink, and distinct activity shapes.
-    // A waiting label is inferred from manual stop, not an actual cloud thinking signal.
+    // No inferred cloud thinking state after returning to idle.
     const char* label=listening?"LISTENING":speaking?"SPEAKING":connecting?"CONNECTING":waiting?"WAITING...":"READY";
     static const char* previous_label=nullptr;
     if (!previous_label || std::strcmp(previous_label,label)!=0) {
@@ -249,13 +257,14 @@ static void eye_tick(lv_timer_t*) {
     if (listening) {
         shift=wave(ms,1800,3);
         w=26;lh=rh=36+wave(ms,1000,3);ly=ry=4;
-        if (BuddyActivity::MicLevel()>=BuddyActivity::threshold.load()) {lh=rh=40;ly=ry=2;}
+        if (BuddyActivity::MicLevel()>=BuddyActivity::EffectiveThreshold()) {lh=rh=40;ly=ry=2;}
     } else if (speaking) {
         shift=wave(ms,1400,4);w=30;lh=rh=27+wave(ms,700,3);ly=ry=4;
         const int audio=BuddyActivity::SpeakerLevel();
         mouth_on=true;mw=12+bounded(audio/200,0,14);mh=2+bounded(audio/130,0,10);my=36;
         const int em=express.load()?BuddyActivity::emotion.load():0;
-        if(em==1 || em==5) {lh=rh=17;w=34;ly=ry=14;}
+        if(em==1) {lh=rh=17;w=34;ly=ry=14;}
+        else if(em==5) {lh=rh=23;w=36;ly=ry=9;shift=wave(ms,1200,2);mw=22;mh=3+bounded(audio/180,0,8);}
         else if(em==2) {lh=21;rh=25;ly=12;ry=8;shift=-4;}
         else if(em==3) {lh=rh=13;ly=ry=18;w=35;brows_on=true;lv_obj_set_pos(left_brow,25,10);lv_obj_set_pos(right_brow,83,10);}
         else if(em==4) {lh=rh=34;w=23;ly=ry=1;}
@@ -283,14 +292,12 @@ static void eye_tick(lv_timer_t*) {
         int nl=std::max(3,lh*scale/120),nr=std::max(3,rh*scale/120);
         ly+=(lh-nl)/2;ry+=(rh-nr)/2;lh=nl;rh=nr;
     }
-    lv_obj_set_size(left_eye,w,lh);lv_obj_set_pos(left_eye,18+shift,ly);
-    lv_obj_set_size(right_eye,w,rh);lv_obj_set_pos(right_eye,78+shift,ry);
-    lv_obj_set_style_radius(left_eye,std::min(10,lh/2),0);
-    lv_obj_set_style_radius(right_eye,std::min(10,rh/2),0);
+    geometry(left_eye,18+shift,ly,w,lh,std::min(10,lh/2));
+    geometry(right_eye,78+shift,ry,w,rh,std::min(10,rh/2));
     show(left_brow,brows_on);show(right_brow,brows_on);
     show(mouth,mouth_on);
     if (mouth_on) {
-        lv_obj_set_size(mouth,mw,mh);lv_obj_set_pos(mouth,64-mw/2,my);
+        geometry(mouth,64-mw/2,my,mw,mh,std::min(10,mh/2));
     }
 }
 static void ensure_eyes() {
@@ -356,16 +363,16 @@ static void check_roam() {
     }
 }
 
-static const char page[] = R"BUDDY(<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>AI Desk Buddy V3.4</title>
+static const char page[] = R"BUDDY(<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>AI Desk Buddy V3.5</title>
 <style>*{box-sizing:border-box}body{margin:0;background:#0d1421;color:#e8eef9;font:16px system-ui,sans-serif}main{max-width:520px;margin:auto;padding:20px}h1{font-size:28px;margin:0}small,dt{color:#a6b9d3}section{background:#172337;border:1px solid #2e405b;border-radius:16px;padding:16px;margin:14px 0}h2{font-size:18px;margin:0 0 12px}label{display:block;margin:10px 0}button,input,select{font:inherit}input[type=password],select{width:100%;background:#0e1829;color:white;border:1px solid #536987;border-radius:9px;padding:10px}button{background:#8bd8f5;color:#102132;font-weight:650;border:0;padding:10px 13px;border-radius:9px;margin:6px 4px 3px 0}button:disabled{opacity:.45}input[type=range]{width:100%;accent-color:#8bd8f5}dl{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:0}dd{margin:0;overflow-wrap:anywhere;text-align:right}canvas{width:100%;max-width:256px;height:auto;image-rendering:pixelated;display:block;margin:10px auto;background:#000;border:1px solid #52667f;border-radius:6px}#message{position:sticky;top:0;z-index:3;background:#0d1421;color:#a5e3ff;padding:8px 0;min-height:34px}p{line-height:1.45}nav{display:flex;flex-wrap:wrap;gap:8px}nav a{color:#a5e3ff;font-size:14px}input[type=file]{max-width:100%}[hidden]{display:none!important}</style></head>
-<body><main><h1>AI Desk Buddy</h1><small>Smart Edition V3.4 / local controls</small><p id="message" role="status">Enter the access code from the USB serial monitor once.</p>
+<body><main><h1>AI Desk Buddy</h1><small>Smart Edition V3.5 / local controls</small><p id="message" role="status">Enter the access code from the USB serial monitor once.</p>
 <section id="login"><h2>Unlock</h2><input id="key" type="password" autocomplete="off" autocapitalize="characters" maxlength="10" aria-label="Access code"><label><input id="remember" type="checkbox" checked> Remember this browser (private devices only)</label><button id="connect">Connect</button></section>
 <div id="controls" hidden><nav><a href="#device">Device</a><a href="#display">Display</a><a href="#photo">Photo</a><a href="#audio">Audio</a><a href="#wifi">Wi-Fi</a></nav>
-<section id="device"><h2>Device status</h2><dl><dt>Network</dt><dd id="ssid">-</dd><dt>IP</dt><dd id="ip">-</dd><dt>Signal</dt><dd id="rssi">-</dd><dt>Channel</dt><dd id="channel">-</dd><dt>Free heap</dt><dd id="heap">-</dd><dt>Activity</dt><dd id="state">-</dd><dt>Clock</dt><dd id="clockState">-</dd><dt>Local address</dt><dd id="localName">-</dd><dt>Mic level</dt><dd id="micLevel">-</dd><dt>Cloud emotion</dt><dd id="emotion">-</dd><dt>Battery</dt><dd>Not measured</dd></dl><button id="listen">Start listening</button><button id="stop">Stop listening</button><button id="restart">Restart device</button></section>
+<section id="device"><h2>Device status</h2><dl><dt>Network</dt><dd id="ssid">-</dd><dt>IP</dt><dd id="ip">-</dd><dt>Signal</dt><dd id="rssi">-</dd><dt>Channel</dt><dd id="channel">-</dd><dt>Free heap</dt><dd id="heap">-</dd><dt>Activity</dt><dd id="state">-</dd><dt>Clock</dt><dd id="clockState">-</dd><dt>Local address</dt><dd id="localName">-</dd><dt>Mic level</dt><dd><span id="micLevel">-</span> <meter id="micMeter" min="0" max="4000" value="0"></meter></dd><dt>Speaker level</dt><dd><span id="speakerLevel">-</span> <meter id="speakerMeter" min="0" max="4000" value="0"></meter></dd><dt>Noise floor / trigger</dt><dd id="noiseInfo">-</dd><dt>Quiet time</dt><dd id="quietTime">-</dd><dt>UDP gaps (events / frames)</dt><dd id="packetGaps">-</dd><dt>Late / decode drops</dt><dd id="packetDrops">-</dd><dt>Cloud emotion</dt><dd id="emotion">-</dd><dt>Battery</dt><dd>Not measured</dd></dl><button id="refreshNow">Refresh status</button><button id="listen">Start listening</button><button id="stop">Stop listening</button><button id="restart">Restart device</button></section>
 <section id="display"><h2>OLED display</h2><canvas id="eyes" width="128" height="64" aria-label="Display style preview"></canvas><label for="face">Display mode</label><select id="face"><option value="0">Original XiaoZhi</option><option value="1">Automatic robot eyes</option><option value="2">Normal</option><option value="3">Happy</option><option value="4">Sleepy</option><option value="5">Surprised</option><option value="6">Sad</option><option value="7">Angry</option><option value="8">Clock and date (IST)</option><option value="9">Uploaded photo or logo</option></select><button id="applyFace">Apply mode</button><label>Contrast: <b id="contrastText">70%</b><input type="range" min="5" max="100" id="contrast" value="70"></label><label><input type="checkbox" id="screen" checked> Display enabled when idle</label><label for="blank">Turn display off after idle</label><select id="blank"><option value="0">Never</option><option value="1">1 minute</option><option value="3">3 minutes</option><option value="5">5 minutes</option><option value="10">10 minutes</option></select><button id="applyDisplay">Save display settings</button><p><small id="displayStatus">Contrast status pending.</small><br><small>Display wakes during conversation or setup. All custom modes show conversation eyes and status, then restore the selected idle mode.</small></p></section>
 <section id="photo"><h2>Photo / logo</h2><p><small>Choose an image from your phone. Conversion to a 128 x 64 one-bit bitmap happens in your browser; only 1024 bytes go to the ESP32. One image is saved.</small></p><input id="file" type="file" accept="image/*"><canvas id="picture" width="128" height="64" aria-label="Monochrome upload preview"></canvas><label>Threshold: <b id="thresholdText">128</b><input type="range" id="threshold" min="0" max="255" value="128"></label><label><input id="invert" type="checkbox"> Invert black and white</label><label><input id="dither" type="checkbox" checked> Dither image</label><button id="upload" disabled>Upload image</button><button id="showPhoto">Show saved image</button><p><small id="photoStatus">-</small></p></section>
 <section id="audio"><h2>Speaker volume</h2><p>Current: <b id="current">-</b></p><label>Requested: <b id="selected">30%</b><input type="range" id="volume" min="10" max="100" value="30"></label><button id="apply">Apply volume</button><p><small>10-100% software range, original driver attenuation retained. Increase gradually. A 0.5 W speaker can be overloaded; stop if distorted, hot or rattling. Use a higher-rated speaker for sustained loud playback.</small></p></section>
-<section id="wifi"><h2>Smart Wi-Fi</h2><p>Saved networks: <b id="saved">-</b></p><label><input id="roam" type="checkbox"> Automatic stronger-network reselection</label><button id="saveRoam">Save roaming preference</button><button id="provision">Manage Wi-Fi networks</button><p><small>Trial mode: if idle and below -72 dBm, scan for saved networks at least 10 dB better and at least -70 dBm. Two confirmations trigger a restart after at least 3 minutes of uptime. The built-in Wi-Fi manager selects a network on boot; not seamless roaming. Manage Wi-Fi opens the original provisioning hotspot and disconnects this panel. Reconnect to Xiaozhi-XXXX, open 192.168.4.1, and add or manage networks using its available controls. IP may change after restart. The saved access code stays the same.</small></p></section><section id="conversation"><h2>Conversation &amp; animation</h2><label>Quiet listening timeout<select id="listenTimeout"><option value="0">Off</option><option value="15">15 seconds</option><option value="30">30 seconds</option><option value="60">60 seconds</option><option value="90">90 seconds</option></select></label><label>Microphone activity threshold<select id="micThreshold"><option value="15">15 (most sensitive)</option><option value="30">30</option><option value="60">60 (default)</option><option value="120">120</option><option value="250">250 (least sensitive)</option></select></label><label><input type="checkbox" id="express" checked> Use cloud emotion tags during speech</label><label>Idle gaze motion<select id="motion"><option value="1">Expressive</option><option value="0">Reduced</option></select></label><button id="saveConversation">Save conversation settings</button><label><input type="checkbox" id="mdnsEnabled" checked> Enable aibuddy.local after restart</label><button id="saveHostname">Save hostname preference</button><p><small>Timeout applies to automatic listening only. Mic level is an experimental sound-activity indicator, not speech recognition; background noise can keep it active, and very quiet speech can be missed. Lower threshold if speech is missed; raise if background noise prevents timeout. Cloud emotions require a supported server tag.</small></p></section><button id="rotateCode">Generate new access code (restart)</button><button id="lock">Log out / forget login</button><p><small>Use only on a trusted private LAN. HTTP is not encrypted. Never expose port 8080 to the internet.</small></p></div></main>
+<section id="wifi"><h2>Smart Wi-Fi</h2><p>Saved networks: <b id="saved">-</b></p><label><input id="roam" type="checkbox"> Automatic stronger-network reselection</label><button id="saveRoam">Save roaming preference</button><button id="provision">Manage Wi-Fi networks</button><p><small>Trial mode: if idle and below -72 dBm, scan for saved networks at least 10 dB better and at least -70 dBm. Two confirmations trigger a restart after at least 3 minutes of uptime. The built-in Wi-Fi manager selects a network on boot; not seamless roaming. Manage Wi-Fi opens the original provisioning hotspot and disconnects this panel. Reconnect to Xiaozhi-XXXX, open 192.168.4.1, and add or manage networks using its available controls. IP may change after restart. The saved access code stays the same.</small></p></section><section id="conversation"><h2>Conversation &amp; animation</h2><label>Quiet listening timeout<select id="listenTimeout"><option value="0">Off</option><option value="15">15 seconds</option><option value="30">30 seconds</option><option value="60">60 seconds</option><option value="90">90 seconds</option></select></label><label>Microphone activity threshold<select id="micThreshold"><option value="15">15 (most sensitive)</option><option value="30">30</option><option value="60">60 (default)</option><option value="120">120</option><option value="250">250 (least sensitive)</option></select></label><label><input type="checkbox" id="adaptive" checked> Auto-calibrate background noise</label><label><input type="checkbox" id="express" checked> Use cloud emotion tags during speech</label><label>Idle gaze motion<select id="motion"><option value="1">Expressive</option><option value="0">Reduced</option></select></label><button id="saveConversation">Save conversation settings</button><label><input type="checkbox" id="mdnsEnabled" checked> Enable aibuddy.local after restart</label><button id="saveHostname">Save hostname preference</button><label><input type="checkbox" id="performance"> Performance mode: pause web panel during conversation</label><button id="savePerformance">Save performance mode</button><p><small>Performance mode frees the HTTP task and sockets while talking; the panel reconnects when idle. Use the physical touch sensor to stop listening. Turn off hostname and restart for additional memory savings. Meters are sampled, not streaming.</small></p><p><small>Timeout applies to automatic listening only; when enabled, a 120-second continuous-listening ceiling also applies. With auto-calibration enabled, the selected threshold is a minimum margin above estimated background noise. Mic level is an experimental sound-activity indicator, not speech recognition; background noise can keep it active, and very quiet speech can be missed. Lower threshold if speech is missed; raise if background noise prevents timeout. Cloud emotions require a supported server tag.</small></p></section><button id="rotateCode">Generate new access code (restart)</button><button id="lock">Log out / forget login</button><p><small>Use only on a trusted private LAN. HTTP is not encrypted. Never expose port 8080 to the internet.</small></p></div></main>
 <script>
 const $=id=>document.getElementById(id);let key='',busy=false,unlocked=false,volumeWaiting=false,bitmap=null,original=null;let latest=null;
 const msg=s=>$('message').textContent=s;
@@ -373,19 +380,19 @@ const STORAGE_KEY='buddy-panel-code-v33';
 function savedKey(){try{return localStorage.getItem(STORAGE_KEY)||''}catch(e){return ''}}
 function rememberKey(){try{if($('remember').checked)localStorage.setItem(STORAGE_KEY,key);else localStorage.removeItem(STORAGE_KEY);return true}catch(e){return false}}
 function logout(message){try{localStorage.removeItem(STORAGE_KEY)}catch(e){}$('key').value='';key='';unlocked=false;volumeWaiting=false;$('controls').hidden=true;$('login').hidden=false;msg(message)}
-async function call(path,options={}){const r=await fetch(path,{...options,cache:'no-store',headers:{'X-Buddy-Key':key,...(options.headers||{})}});if(!r.ok){const e=Error(await r.text()||('HTTP '+r.status));e.status=r.status;throw e;}return r.json()}
-function applyStatus(s,initial){latest=s;$('ssid').textContent=s.ssid;$('ip').textContent=s.ip;$('rssi').textContent=s.rssi+' dBm';$('channel').textContent=s.channel;$('heap').textContent=Math.round(s.heap/1024)+' KB';$('state').textContent=s.listening?'Listening':s.speaking?'Speaking':s.connecting?'Connecting':s.idle?'Idle':'Busy';$('clockState').textContent=s.clock_ready?'Synced':'Not synced';$('localName').textContent=s.mdns?'aibuddy.local:8080':'Use IP address';$('micLevel').textContent=s.mic_level;$('emotion').textContent=['Neutral','Happy','Sad','Angry','Surprised','Love','Sleepy','Confused'][s.emotion]||'Neutral';$('current').textContent=s.volume+'%';$('saved').textContent=s.saved.join(', ')||'None reported';$('apply').disabled=!s.idle||s.volume_result===1;$('listen').disabled=!s.idle;$('stop').disabled=!s.listening;$('restart').disabled=!s.idle;$('provision').disabled=!s.idle;$('rotateCode').disabled=!s.idle;$('upload').disabled=!s.idle||!bitmap;$('showPhoto').disabled=!s.photo;$('photoStatus').textContent=s.photo?'Saved image present.':'No saved image.';$('applyDisplay').disabled=!s.oled;$('displayStatus').textContent=s.oled?'Driver contrast: '+(s.contrast_applied<0?'pending':s.contrast_applied+'%'):'OLED contrast hook unavailable.';
+async function call(path,options={}){const ctrl=new AbortController(),timer=setTimeout(()=>ctrl.abort(),5000);try{const r=await fetch(path,{...options,signal:ctrl.signal,cache:'no-store',headers:{'X-Buddy-Key':key,...(options.headers||{})}});if(!r.ok){const e=Error(await r.text()||('HTTP '+r.status));e.status=r.status;throw e;}return await r.json()}finally{clearTimeout(timer)}}
+function applyStatus(s,initial){latest=s;$('ssid').textContent=s.ssid;$('ip').textContent=s.ip;$('rssi').textContent=s.rssi+' dBm';$('channel').textContent=s.channel;$('heap').textContent=Math.round(s.heap/1024)+' KB';$('state').textContent=s.listening?'Listening':s.speaking?'Speaking':s.connecting?'Connecting':s.idle?'Idle':'Busy';$('clockState').textContent=s.clock_ready?'Synced':'Not synced';$('localName').textContent=s.mdns?'aibuddy.local:8080':'Use IP address';$('micLevel').textContent=s.mic_level;$('speakerLevel').textContent=s.speaker_level;$('micMeter').value=s.mic_level;$('speakerMeter').value=s.speaker_level;$('noiseInfo').textContent=s.noise_floor+' / '+s.effective_threshold;$('quietTime').textContent=Math.floor(s.quiet_ms/1000)+' s';$('packetGaps').textContent=s.gap_events+' / '+s.gap_frames;$('packetDrops').textContent=s.late_frames+' / '+s.decode_drops;$('emotion').textContent=['Neutral','Happy','Sad','Angry','Surprised','Love','Sleepy','Confused'][s.emotion]||'Neutral';$('current').textContent=s.volume+'%';if(s.idle)$('saved').textContent=s.saved.join(', ')||'None reported';$('apply').disabled=!s.idle||s.volume_result===1;$('listen').disabled=!s.idle;$('stop').disabled=!s.listening;$('restart').disabled=!s.idle;$('provision').disabled=!s.idle;$('rotateCode').disabled=!s.idle;$('upload').disabled=!s.idle||!bitmap;$('showPhoto').disabled=!s.photo;$('photoStatus').textContent=s.photo?'Saved image present.':'No saved image.';$('applyDisplay').disabled=!s.oled;$('displayStatus').textContent=s.oled?'Driver contrast: '+(s.contrast_applied<0?'pending':s.contrast_applied+'%'):'OLED contrast hook unavailable.';
 if(volumeWaiting&&s.volume_result!==1){msg(s.volume_result===2&&s.volume===s.volume_target?'Driver confirmed '+s.volume+'%':s.volume_result===3?'Device became busy; retry when idle.':'Volume not confirmed.');volumeWaiting=false}
-if(initial){$('mdnsEnabled').checked=s.mdns_enabled;$('listenTimeout').value=s.listen_timeout;$('micThreshold').value=s.mic_threshold;$('express').checked=s.express;$('motion').value=s.motion;$('roam').checked=s.roaming;$('face').value=s.face;$('volume').value=Math.min(100,Math.max(10,s.volume));$('selected').textContent=$('volume').value+'%';$('contrast').value=s.contrast;$('contrastText').textContent=s.contrast+'%';$('screen').checked=s.screen;$('blank').value=s.blank_minutes;$('login').hidden=true;$('controls').hidden=false;unlocked=true;preview();msg('Connected.')}}
-async function refresh(initial=false){if(busy||!key)return;busy=true;try{applyStatus(await call('/api/status'),initial);if(initial&&!rememberKey())msg('Connected. Browser could not save login.')}catch(e){if(e.status===401){logout('Access code not accepted. Enter the current code.')}else{msg('Connection: '+e.message);if(initial)key=''}}finally{busy=false}}
+if(initial){$('performance').checked=s.performance;$('adaptive').checked=s.adaptive;$('mdnsEnabled').checked=s.mdns_enabled;$('listenTimeout').value=s.listen_timeout;$('micThreshold').value=s.mic_threshold;$('express').checked=s.express;$('motion').value=s.motion;$('roam').checked=s.roaming;$('face').value=s.face;$('volume').value=Math.min(100,Math.max(10,s.volume));$('selected').textContent=$('volume').value+'%';$('contrast').value=s.contrast;$('contrastText').textContent=s.contrast+'%';$('screen').checked=s.screen;$('blank').value=s.blank_minutes;$('login').hidden=true;$('controls').hidden=false;unlocked=true;preview();msg('Connected.')}}
+async function refresh(initial=false){if(busy||!key)return;busy=true;try{applyStatus(await call('/api/status'),initial);if(initial&&!rememberKey())msg('Connected. Browser could not save login.');else if($('message').textContent.startsWith('Connection:'))msg('Connected.')}catch(e){if(e.status===401){logout('Access code not accepted. Enter the current code.')}else{msg('Connection: '+e.message);if(initial)key=''}}finally{busy=false}}
 async function post(path,value,message,binary=false){if(busy){msg('Status refresh in progress; press again.');return false}busy=true;try{await call(path,{method:'POST',body:binary?value:String(value),headers:{'Content-Type':binary?'application/octet-stream':'text/plain'}});msg(message);return true}catch(e){if(e.status===401)logout('Session not accepted. Enter your access code.');else msg(e.message);return false}finally{busy=false;setTimeout(()=>refresh(),600)}}
 $('connect').onclick=()=>{if(busy)return;key=$('key').value.trim().toUpperCase();if(!/^[A-HJ-NP-Z2-9]{10}$/.test(key)){key='';msg('Enter the 10-character access code.');return;}$('key').value='';refresh(true)};$('key').onkeydown=e=>{if(e.key==='Enter')$('connect').click()};$('rotateCode').onclick=()=>{if(confirm('Generate a new access code? USB serial monitor is needed after restart.'))post('/api/action',5,'Access-code reset requested. Watch USB serial monitor.')};$('lock').onclick=()=>{if(!busy)logout('Logged out. Saved login cleared.')};
 $('volume').oninput=()=>$('selected').textContent=$('volume').value+'%';$('apply').onclick=async()=>{if(await post('/api/volume',$('volume').value,'Waiting for audio driver confirmation...'))volumeWaiting=true};$('saveRoam').onclick=()=>post('/api/roaming',$('roam').checked?1:0,'Wi-Fi preference saved.');$('applyFace').onclick=()=>post('/api/face',$('face').value,'Display mode saved.');$('contrast').oninput=()=>$('contrastText').textContent=$('contrast').value+'%';$('applyDisplay').onclick=()=>post('/api/display',$('contrast').value.padStart(3,'0')+($('screen').checked?'1':'0')+$('blank').value.padStart(2,'0'),'Display settings saved.');$('showPhoto').onclick=async()=>{if(await post('/api/face',9,'Saved image selected.')){$('face').value='9';preview()}};
-$('saveHostname').onclick=()=>post('/api/action',$('mdnsEnabled').checked?6:7,'Hostname preference saved. Restart to apply.');$('saveConversation').onclick=()=>post('/api/conversation',$('listenTimeout').value.padStart(2,'0')+$('micThreshold').value.padStart(3,'0')+($('express').checked?'1':'0')+$('motion').value,'Conversation settings saved.');$('listen').onclick=()=>post('/api/action',1,'Automatic listening requested.');$('stop').onclick=()=>post('/api/action',2,'Stop listening requested.');$('restart').onclick=()=>{if(confirm('Restart AI Buddy? Its IP address may change.'))post('/api/action',3,'Restart requested. Check serial monitor for new address.')};$('provision').onclick=()=>{if(confirm('Enter Wi-Fi setup? This disconnects the mobile panel.'))post('/api/action',4,'Wi-Fi setup requested. Connect to Xiaozhi hotspot.')};
+$('refreshNow').onclick=()=>refresh();$('savePerformance').onclick=()=>post('/api/action',$('performance').checked?8:9,'Performance mode saved.');$('saveHostname').onclick=()=>post('/api/action',$('mdnsEnabled').checked?6:7,'Hostname preference saved. Restart to apply.');$('saveConversation').onclick=()=>post('/api/conversation',$('listenTimeout').value.padStart(2,'0')+$('micThreshold').value.padStart(3,'0')+($('express').checked?'1':'0')+$('motion').value+($('adaptive').checked?'1':'0'),'Conversation settings saved.');$('listen').onclick=()=>post('/api/action',1,'Automatic listening requested.');$('stop').onclick=()=>post('/api/action',2,'Stop listening requested.');$('restart').onclick=()=>{if(confirm('Restart AI Buddy? Its IP address may change.'))post('/api/action',3,'Restart requested. Check serial monitor for new address.')};$('provision').onclick=()=>{if(confirm('Enter Wi-Fi setup? This disconnects the mobile panel.'))post('/api/action',4,'Wi-Fi setup requested. Connect to Xiaozhi hotspot.')};
 function preview(){const c=$('eyes').getContext('2d'),m=+$('face').value;c.fillStyle='#000';c.fillRect(0,0,128,64);c.fillStyle='#fff';if(m===8||m===9||m===0){c.font='12px sans-serif';c.textAlign='center';c.fillText(m===8?'12:34 IST':m===9?'PHOTO / LOGO':'XIAOZHI',64,36);return}let h=m===4?5:m===3?20:m===5?44:m===6?22:m===7?16:36,y=m===4?31:m===3?19:m===5?7:m===6?25:m===7?23:12,w=m===7?36:m===5?25:29;for(const x of [20,79]){c.beginPath();if(c.roundRect)c.roundRect(x,y,w,h,Math.min(10,h/2));else c.rect(x,y,w,h);c.fill()}if([3,6,7].includes(m))c.fillRect(55,49,18,4)}$('face').onchange=preview;
 $('file').onchange=()=>{const f=$('file').files[0];if(!f)return;if(f.size>20*1024*1024){msg('Select an image under 20 MB.');return}const url=URL.createObjectURL(f),img=new Image();img.onload=()=>{const ctx=$('picture').getContext('2d',{willReadFrequently:true});ctx.fillStyle='#000';ctx.fillRect(0,0,128,64);const k=Math.min(128/img.width,64/img.height),w=Math.max(1,Math.round(img.width*k)),h=Math.max(1,Math.round(img.height*k));ctx.drawImage(img,Math.floor((128-w)/2),Math.floor((64-h)/2),w,h);original=ctx.getImageData(0,0,128,64);URL.revokeObjectURL(url);convert()};img.onerror=()=>{URL.revokeObjectURL(url);msg('Could not decode this image.')};img.src=url};
 function convert(){const t=+$('threshold').value;$('thresholdText').textContent=t;if(!original)return;const ctx=$('picture').getContext('2d'),out=ctx.createImageData(128,64),g=new Float32Array(8192);bitmap=new Uint8Array(1024);for(let i=0;i<8192;i++){const p=i*4;g[i]=.299*original.data[p]+.587*original.data[p+1]+.114*original.data[p+2]}for(let y=0;y<64;y++)for(let x=0;x<128;x++){const i=y*128+x,p=i*4,white=g[i]>=t,v=white?255:0,err=g[i]-v;if($('dither').checked){if(x<127)g[i+1]+=err*7/16;if(y<63){if(x>0)g[i+127]+=err*3/16;g[i+128]+=err*5/16;if(x<127)g[i+129]+=err/16}}const bit=$('invert').checked?!white:white;if(bit)bitmap[i>>3]|=128>>(i&7);out.data[p]=out.data[p+1]=out.data[p+2]=bit?255:0;out.data[p+3]=255}ctx.putImageData(out,0,0);$('upload').disabled=!latest?.idle}
-for(const n of ['threshold','invert','dither'])$(n).oninput=convert;$('upload').onclick=async()=>{if(bitmap&&await post('/api/photo',bitmap,'Image uploaded and stored. Select Show saved image.',true))$('showPhoto').disabled=false};let pollCount=0;setInterval(()=>{if(unlocked&&!document.hidden && (!latest||latest.idle||(++pollCount%2===0)))refresh()},5000);preview();
+for(const n of ['threshold','invert','dither'])$(n).oninput=convert;$('upload').onclick=async()=>{if(bitmap&&await post('/api/photo',bitmap,'Image uploaded and stored. Select Show saved image.',true))$('showPhoto').disabled=false};let pollCount=0;setInterval(()=>{if(unlocked&&!document.hidden && (!latest||latest.idle||(++pollCount%2===0)))refresh()},6000);preview();
 const remembered=savedKey();if(remembered){$('key').value=remembered;key=remembered;msg('Checking saved login...');refresh(true).then(()=>{if(unlocked)$('key').value='';})}
 </script></body></html>
 )BUDDY";
@@ -446,13 +453,23 @@ static esp_err_t status(httpd_req_t* req) {
     cJSON_AddBoolToObject(root,"mdns",mdns_ready.load());
     cJSON_AddBoolToObject(root,"mdns_enabled",mdns_enabled.load());
     cJSON_AddNumberToObject(root,"mic_level",BuddyActivity::MicLevel());
+    cJSON_AddNumberToObject(root,"speaker_level",BuddyActivity::SpeakerLevel());
+    cJSON_AddNumberToObject(root,"noise_floor",BuddyActivity::noise_floor.load());
+    cJSON_AddNumberToObject(root,"effective_threshold",BuddyActivity::EffectiveThreshold());
+    cJSON_AddNumberToObject(root,"quiet_ms",BuddyActivity::QuietMs());
+    cJSON_AddNumberToObject(root,"gap_events",BuddyActivity::gap_events.load());
+    cJSON_AddNumberToObject(root,"gap_frames",BuddyActivity::gap_frames.load());
+    cJSON_AddNumberToObject(root,"late_frames",BuddyActivity::late_frames.load());
+    cJSON_AddNumberToObject(root,"decode_drops",BuddyActivity::decode_drops.load());
+    cJSON_AddBoolToObject(root,"adaptive",BuddyActivity::adaptive.load());
+    cJSON_AddBoolToObject(root,"performance",performance.load());
     cJSON_AddNumberToObject(root,"emotion",BuddyActivity::emotion.load());
     cJSON_AddNumberToObject(root,"listen_timeout",BuddyActivity::timeout_seconds.load());
     cJSON_AddNumberToObject(root,"mic_threshold",BuddyActivity::threshold.load());
     cJSON_AddBoolToObject(root,"express",express.load());
     cJSON_AddNumberToObject(root,"motion",motion.load());
     cJSON* names=cJSON_AddArrayToObject(root,"saved");
-    if (names) for (const auto& name:saved_ssids()) cJSON_AddItemToArray(names,cJSON_CreateString(name.c_str()));
+    if (names && Application::GetInstance().GetDeviceState()==kDeviceStateIdle) for (const auto& name:saved_ssids()) cJSON_AddItemToArray(names,cJSON_CreateString(name.c_str()));
     char* json = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
     if (!json) return reply(req, "503 Service Unavailable", "Low memory.");
@@ -561,6 +578,10 @@ static esp_err_t action(httpd_req_t* req) {
     int v=single_digit(req);auto& app=Application::GetInstance();auto state=app.GetDeviceState();
     if(v==1 && state==kDeviceStateIdle){app.ToggleChatState();return json_ok(req);}
     if(v==2 && state==kDeviceStateListening){app.StopListening();return json_ok(req);}
+    if((v==8||v==9) && state==kDeviceStateIdle) {
+        if(!persist_int("perf",v==8?1:0))return reply(req,"503 Service Unavailable","Could not save performance preference.");
+        performance.store(v==8);ESP_LOGI(TAG,"Performance mode: %d",v==8);return json_ok(req);
+    }
     if(v==6||v==7) {
         if(!persist_int("mdns_on",v==6?1:0))return reply(req,"503 Service Unavailable","Could not save hostname preference.");
         mdns_enabled.store(v==6);return json_ok(req);
@@ -573,12 +594,13 @@ static esp_err_t action(httpd_req_t* req) {
 }
 static esp_err_t conversation_settings(httpd_req_t* req) {
     if(!authorized(req))return ESP_OK;
-    char b[8]={};if(!read_exact(req,b,7))return reply(req,"400 Bad Request","Invalid conversation settings.");
-    for(int i=0;i<7;++i)if(b[i]<'0'||b[i]>'9')return reply(req,"400 Bad Request","Invalid settings.");
-    const int sec=(b[0]-'0')*10+b[1]-'0', th=(b[2]-'0')*100+(b[3]-'0')*10+b[4]-'0', em=b[5]-'0', mot=b[6]-'0';
-    if((sec!=0&&sec!=15&&sec!=30&&sec!=60&&sec!=90)||(th!=15&&th!=30&&th!=60&&th!=120&&th!=250)||em>1||mot>1)return reply(req,"400 Bad Request","Invalid settings values.");
-    if(!persist_int("listen_sec",sec)||!persist_int("mic_th",th)||!persist_int("express",em)||!persist_int("motion",mot))return reply(req,"503 Service Unavailable","Could not save settings.");
-    BuddyActivity::timeout_seconds.store(sec);BuddyActivity::threshold.store(th);express.store(em!=0);motion.store(mot);
+    char b[9]={};if(!read_exact(req,b,8))return reply(req,"400 Bad Request","Invalid conversation settings.");
+    for(int i=0;i<8;++i)if(b[i]<'0'||b[i]>'9')return reply(req,"400 Bad Request","Invalid settings.");
+    const int sec=(b[0]-'0')*10+b[1]-'0', th=(b[2]-'0')*100+(b[3]-'0')*10+b[4]-'0', em=b[5]-'0', mot=b[6]-'0', adapt=b[7]-'0';
+    if((sec!=0&&sec!=15&&sec!=30&&sec!=60&&sec!=90)||(th!=15&&th!=30&&th!=60&&th!=120&&th!=250)||em>1||mot>1||adapt>1)return reply(req,"400 Bad Request","Invalid settings values.");
+    if(!persist_int("listen_sec",sec)||!persist_int("mic_th",th)||!persist_int("express",em)||!persist_int("motion",mot)||!persist_int("adaptive",adapt))return reply(req,"503 Service Unavailable","Could not save settings.");
+    BuddyActivity::timeout_seconds.store(sec);BuddyActivity::threshold.store(th);express.store(em!=0);motion.store(mot);BuddyActivity::adaptive.store(adapt!=0);
+    ESP_LOGI(TAG,"Conversation settings: quiet=%d s threshold=%d adaptive=%d",sec,th,adapt);
     return json_ok(req);
 }
 static void start_mdns() {
@@ -592,8 +614,7 @@ static void start_mdns() {
     if(err==ESP_OK){
         mdns_ready.store(true);
         ESP_LOGI(TAG,"Local panel: http://aibuddy.local:%d",PORT);
-        err=mdns_service_add("AI Desk Buddy","_http","_tcp",PORT,nullptr,0);
-        if(err!=ESP_OK)ESP_LOGW(TAG,"mDNS HTTP service: %s",esp_err_to_name(err));
+        // Hostname resolution is sufficient; skip optional DNS-SD advertisement.
     } else ESP_LOGW(TAG,"mDNS hostname: %s; use IP",esp_err_to_name(err));
 }
 static bool start_server() {
@@ -630,16 +651,25 @@ static void task(void*) {
         screen_enabled.store(cfg.GetInt("screen",1)!=0);blank_minutes.store(bounded(cfg.GetInt("blank_min",0),0,10));
         BuddyActivity::timeout_seconds.store(bounded(cfg.GetInt("listen_sec",30),0,90));
         BuddyActivity::threshold.store(bounded(cfg.GetInt("mic_th",60),15,250));
+        BuddyActivity::adaptive.store(cfg.GetInt("adaptive",1)!=0);performance.store(cfg.GetInt("perf",0)!=0);
         express.store(cfg.GetInt("express",1)!=0);mdns_enabled.store(cfg.GetInt("mdns_on",1)!=0);motion.store(bounded(cfg.GetInt("motion",1),0,1));}
     load_photo();
-    ESP_LOGI(TAG,"Smart Edition V3.4 trial; roaming %s",roaming.load()?"enabled":"disabled");
+    ESP_LOGI(TAG,"Smart Edition V3.5 trial; roaming %s",roaming.load()?"enabled":"disabled");
     std::string previous_ip;
     int cycles=0;
     bool key_ready=false;
+    unsigned busy_cycles=0;
+    bool panel_paused=false;
     while (true) {
         auto& wifi=WifiManager::GetInstance();
         bool connected=wifi.IsConnected() && !wifi.IsConfigMode();
         if (connected) {
+            const auto state=Application::GetInstance().GetDeviceState();
+            const bool active=state==kDeviceStateListening||state==kDeviceStateSpeaking||state==kDeviceStateConnecting;
+            if(performance.load() && active){if(busy_cycles<3)++busy_cycles;}else busy_cycles=0;
+            if(server && busy_cycles>=2){
+                if(httpd_stop(server)==ESP_OK){server=nullptr;panel_paused=true;ESP_LOGI(TAG,"Performance: HTTP paused; heap %lu",static_cast<unsigned long>(esp_get_free_heap_size()));}
+            }
             auto ip=wifi.GetIpAddress();
             if (!server && Application::GetInstance().GetDeviceState()==kDeviceStateIdle && esp_get_free_heap_size()>30000) {
                 if (!key_ready) {
@@ -650,7 +680,8 @@ static void task(void*) {
                 }
                 if (start_server()) {
                     ESP_LOGI(TAG,"Mobile panel: http://%s:%d",ip.c_str(),PORT);
-                    ESP_LOGI(TAG,"Mobile access key (private): %s",access_key);
+                    if(panel_paused){panel_paused=false;ESP_LOGI(TAG,"Performance: HTTP resumed");}
+                    else ESP_LOGI(TAG,"Mobile access key (private): %s",access_key);
                 } else ESP_LOGW(TAG,"Mobile HTTP start failed; will retry");
             }
             if (server && Application::GetInstance().GetDeviceState()==kDeviceStateIdle)start_mdns();
@@ -665,7 +696,7 @@ static void task(void*) {
             }
         } else {
             if (server) {httpd_stop(server);server=nullptr;}
-            previous_ip.clear();cycles=0;
+            previous_ip.clear();cycles=0;busy_cycles=0;panel_paused=false;
         }
         if (connected) {
             ensure_eyes();

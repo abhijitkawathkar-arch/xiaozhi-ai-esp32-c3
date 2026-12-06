@@ -1,5 +1,5 @@
 #pragma once
-// Smart Edition V3.4: shared, bounded audio telemetry. No new audio queues.
+// Smart Edition V3.5: shared, bounded audio telemetry. No new audio queues.
 #include <atomic>
 #include <cstdint>
 #include <cstddef>
@@ -7,45 +7,76 @@
 #include <esp_timer.h>
 
 namespace BuddyActivity {
-inline std::atomic<int> timeout_seconds{0}; // mobile module loads stored default
-inline std::atomic<int> threshold{60};
-inline std::atomic<int> mic_level{0}, speaker_level{0};
-inline std::atomic<uint32_t> last_sound{0}, last_mic{0}, last_output{0};
-inline std::atomic<int> emotion{0}; // 0 neutral, 1 happy, 2 sad, 3 angry, 4 surprise, 5 love, 6 sleepy, 7 confused
-inline std::atomic<bool> listening{false};
-inline uint32_t Now() {return static_cast<uint32_t>(esp_timer_get_time()/1000);}
-// Mean absolute deviation from frame DC offset; sample every fourth PCM value.
-inline int Level(const int16_t* pcm, size_t n) {
-    if (!pcm || !n) return 0;
-    int64_t sum=0; size_t count=0;
-    for(size_t i=0;i<n;i+=4){sum+=pcm[i];++count;}
-    const int mean=static_cast<int>(sum/static_cast<int64_t>(count));
-    uint64_t total=0;
-    for(size_t i=0;i<n;i+=4){const int d=int(pcm[i])-mean;total+=static_cast<unsigned>(d<0?-d:d);}
+inline std::atomic<int> timeout_seconds{30}, threshold{60};
+inline std::atomic<int> mic_level{0}, speaker_level{0}, noise_floor{0};
+inline std::atomic<uint32_t> last_sound{0}, last_mic{0}, last_output{0}, listen_start{0}, epoch{0};
+inline std::atomic<uint32_t> gap_events{0}, gap_frames{0}, late_frames{0}, decode_drops{0}, outside_speech{0};
+inline std::atomic<int> emotion{0};
+inline std::atomic<bool> listening{false}, adaptive{true};
+inline uint32_t Now(){return static_cast<uint32_t>(esp_timer_get_time()/1000);}
+// Bound both passes to 256 samples; 32-bit accumulators safely cover this range.
+inline int Level(const int16_t* pcm, size_t n){
+    if(!pcm || !n)return 0;
+    const size_t step=(n+255)/256>4?(n+255)/256:4;
+    int32_t sum=0;size_t count=0;
+    for(size_t i=0;i<n;i+=step){sum+=pcm[i];++count;}
+    const int mean=sum/static_cast<int32_t>(count);
+    uint32_t total=0;
+    for(size_t i=0;i<n;i+=step){int d=int(pcm[i])-mean;total+=static_cast<unsigned>(d<0?-d:d);}
     return static_cast<int>(total/count);
 }
-inline void ListenState(bool on) {
+inline int EffectiveThreshold(){
+    const int base=threshold.load(), floor=noise_floor.load();
+    if(!adaptive.load())return base;
+    const int margin=floor/2>base?floor/2:base;
+    return floor+margin;
+}
+inline void ListenState(bool on){
     listening.store(false);
-    if(on){last_sound.store(Now());mic_level.store(0);last_mic.store(0);emotion.store(0);}
+    if(on){const uint32_t now=Now();listen_start.store(now);last_sound.store(now);mic_level.store(0);last_mic.store(0);noise_floor.store(0);emotion.store(0);epoch.fetch_add(1);}
     listening.store(on);
 }
-inline void Input(const int16_t* pcm,size_t n) {
-    if(!listening.load())return;
-    const int level=Level(pcm,n);const uint32_t output=last_output.load();const uint32_t now=Now();
+inline void Input(const int16_t* pcm,size_t n){
+    if(!listening.load() || !pcm || !n)return;
+    // These local variables belong exclusively to the audio input callback.
+    static uint32_t seen=0, window=0, prior=0;
+    static int low=32767, hits=0;
+    const uint32_t generation=epoch.load(), now=Now();
+    if(generation!=seen){seen=generation;window=now;prior=now;low=32767;hits=0;}
+    const int level=Level(pcm,n);
+    if(!listening.load() || epoch.load()!=generation)return;
     mic_level.store(level);last_mic.store(now);
-    // Ignore playback and its short tail, to avoid treating our own beep as speech.
-    if(now-output>300U && level>=threshold.load())last_sound.store(now);
+    const uint32_t output=last_output.load();
+    if(output && now-output<450U){hits=0;return;}
+    if(level<low)low=level;
+    if(now-window>=1000U){
+        int floor=noise_floor.load();
+        // Low-envelope estimate; follow quieter frames promptly and rising noise slowly.
+        if(floor==0 || low<floor)floor=low;else floor+=(low-floor+3)/4;
+        noise_floor.store(floor>12000?12000:floor);
+        window=now;low=32767;
+    }
+    if(now-prior>250U)hits=0;
+    prior=now;
+    if(level>=EffectiveThreshold()){
+        if(hits<3)++hits;
+        if(hits>=3 && listening.load() && epoch.load()==generation)last_sound.store(now);
+    }else hits=0;
 }
-inline void Output(const int16_t* pcm,size_t n) {
-    speaker_level.store(Level(pcm,n));last_output.store(Now());
+inline void Output(const int16_t* pcm,size_t n){speaker_level.store(Level(pcm,n));last_output.store(Now());}
+inline int MicLevel(){return listening.load() && Now()-last_mic.load()<400U?mic_level.load():0;}
+inline int SpeakerLevel(){return Now()-last_output.load()<250U?speaker_level.load():0;}
+inline uint32_t QuietMs(){return listening.load()?Now()-last_sound.load():0;}
+inline uint32_t ListenMs(){return listening.load()?Now()-listen_start.load():0;}
+// 0 disabled/not elapsed, 1 quiet threshold, 2 maximum continuous listening.
+// Ceiling applies only when a timeout is enabled; never interrupts speaking/manual mode.
+inline int TimeoutReason(){const int sec=timeout_seconds.load();if(!listening.load()||sec<=0)return 0;
+    if(ListenMs()>=120000U)return 2;
+    return QuietMs()>=static_cast<uint32_t>(sec)*1000U?1:0;
 }
-inline int MicLevel(){const uint32_t last=last_mic.load();return Now()-last<400U?mic_level.load():0;}
-inline int SpeakerLevel(){const uint32_t last=last_output.load();return Now()-last<250U?speaker_level.load():0;}
-inline bool TimedOut() {
-    const int sec=timeout_seconds.load();
-    const uint32_t last=last_sound.load();
-    return listening.load() && sec>0 && Now()-last>=static_cast<uint32_t>(sec)*1000U;
-}
+inline bool TimedOut(){return TimeoutReason()!=0;}
+inline bool NoteGap(uint32_t missing){gap_frames.fetch_add(missing);const uint32_t n=gap_events.fetch_add(1)+1;return n==1 || n%16==0;}
+inline bool NoteLate(){const uint32_t n=late_frames.fetch_add(1)+1;return n==1 || n%16==0;}
 inline void SetEmotion(const char* s) {
     if(!s)return;
     int e=0;
