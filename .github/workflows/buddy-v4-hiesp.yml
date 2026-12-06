@@ -1,8 +1,8 @@
-name: AI Desk Buddy V4 RC2 Hi ESP
+name: AI Desk Buddy V4 RC2a Hi ESP
 
 on:
   push:
-    branches: [buddy-v4-hiesp]
+    branches: [main, buddy-v4-hiesp]
     paths: ['.github/workflows/buddy-v4-hiesp.yml']
   workflow_dispatch:
 
@@ -31,6 +31,7 @@ jobs:
           from pathlib import Path
           import argparse
           import subprocess
+          import re
 
           BASE = '74730d2bb69404589dbac0c7e741854d29b6e89f'
           parser = argparse.ArgumentParser()
@@ -45,10 +46,27 @@ jobs:
               if path not in files:
                   files[path] = (root/path).read_text(encoding='utf-8')
               s = files[path]
+              # The baseline is pinned. Keep the unique-match guard, but tolerate
+              # whitespace-only lines and indentation in multiline C++ snippets.
               n = s.count(old)
-              if n != 1:
-                  raise SystemExit(f'{path}: expected one match, found {n}: {old[:100]!r}. No changes written.')
-              files[path] = s.replace(old,new,1)
+              if n == 1:
+                  files[path] = s.replace(old,new,1)
+                  print(f'Matched {path}: {old.splitlines()[0].strip()[:80]} (exact)', flush=True)
+                  return
+              if n == 0 and '\n' in old:
+                  lines = [line.strip() for line in old.splitlines() if line.strip()]
+                  # Preserve all non-whitespace characters and all internal line text.
+                  # Do not allow skipping non-blank source lines.
+                  sep = r'[ \t]*\n(?:[ \t]*\n)*[ \t]*'
+                  pattern = r'(?m)^[ \t]*' + sep.join(re.escape(line) for line in lines)
+                  matches = list(re.finditer(pattern,s))
+                  if len(matches) == 1:
+                      m = matches[0]
+                      files[path] = s[:m.start()] + new + s[m.end():]
+                      print(f'Matched {path}: {lines[0][:80]} (whitespace fallback)', flush=True)
+                      return
+                  n = len(matches)
+              raise SystemExit(f'{path}: expected one unique source match, found {n}: {old[:160]!r}. No changes written.')
 
           codec = 'main/audio/audio_codec.cc'
           edit(codec, '#include <cstring>', '#include <cstring>\n#include <algorithm>\n#include <nvs.h>')
@@ -197,16 +215,16 @@ jobs:
                   volume_result.store(actual==value && saved==value?2:4);''')
           edit(mobile, ''''Driver confirmed '+s.volume+'%':''', ''''Saved to device '+s.volume+'%':''')
           edit(mobile, 'ESP_LOGI(TAG,"Mobile volume verified: requested %d, actual %d",value,actual);', 'ESP_LOGI(TAG,"Mobile volume: requested %d, actual %d, saved %d",value,actual,saved);')
-          edit(mobile, '"Smart Edition V3.5 trial; roaming %s"', '"Smart Edition V4.0 RC2 Hi ESP; roaming %s"')
+          edit(mobile, '"Smart Edition V3.5 trial; roaming %s"', '"Smart Edition V4.0 RC2a Hi ESP; roaming %s"')
           # Source text may contain more version labels; preserve them if not present.
           for path in files:
               if path == mobile:
-                  files[path] = files[path].replace('Smart Edition V3.5', 'Smart Edition V4.0 RC2 Hi ESP')
+                  files[path] = files[path].replace('Smart Edition V3.5', 'Smart Edition V4.0 RC2a Hi ESP').replace('AI Desk Buddy V3.5', 'AI Desk Buddy V4.0 RC2a Hi ESP')
           for path, content in files.items():
               (root/path).write_text(content, encoding='utf-8', newline='\n')
               print('Patched', path)
           subprocess.run(['git','diff','--check'], cwd=root, check=True)
-          print('V4.0 RC2 Hi ESP patch applied. Compile and run acceptance tests before release.')
+          print('V4.0 RC2a Hi ESP patch applied. Compile and run acceptance tests before release.')
           BUDDY_PATCH_PY
       - name: Enable offline Hi ESP wake word
         shell: bash
@@ -277,6 +295,6 @@ jobs:
       - name: Upload firmware and source patch
         uses: actions/upload-artifact@v4
         with:
-          name: AI-Desk-Buddy-V4-RC2-HiESP-ESP32C3
+          name: AI-Desk-Buddy-V4-RC2a-HiESP-ESP32C3
           path: buddy-output/
           if-no-files-found: error
