@@ -91,16 +91,17 @@ touch_button_.OnClick([this]() {
     auto& app = Application::GetInstance();
     auto state = app.GetDeviceState();
 
-    if (state == kDeviceStateIdle ||
-        state == kDeviceStateSpeaking) {
-
-        ESP_LOGI(TAG, "Touch: Start listening");
-        app.StartListening();
+    if (state == kDeviceStateIdle) {
+        ESP_LOGI(TAG, "Touch: Automatic listening");
+        app.ToggleChatState();
 
     } else if (state == kDeviceStateListening) {
-
         ESP_LOGI(TAG, "Touch: Stop listening");
         app.StopListening();
+
+    } else if (state == kDeviceStateSpeaking) {
+        ESP_LOGI(TAG, "Touch: Interrupt speaking");
+        app.ToggleChatState();
     }
 });
 
