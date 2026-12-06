@@ -1,0 +1,282 @@
+name: AI Desk Buddy V4 RC2 Hi ESP
+
+on:
+  push:
+    branches: [buddy-v4-hiesp]
+    paths: ['.github/workflows/buddy-v4-hiesp.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    container:
+      image: espressif/idf:release-v5.5
+    steps:
+      - name: Checkout known working V3.5 baseline
+        uses: actions/checkout@v4
+        with:
+          ref: 74730d2bb69404589dbac0c7e741854d29b6e89f
+          persist-credentials: false
+      - name: Apply V4 audio and persistence patch
+        shell: bash
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          python - <<'BUDDY_PATCH_PY'
+          #!/usr/bin/env python3
+          """Apply narrowly scoped V4 changes to the known V3.5 checkout. No network access required."""
+          from pathlib import Path
+          import argparse
+          import subprocess
+
+          BASE = '74730d2bb69404589dbac0c7e741854d29b6e89f'
+          parser = argparse.ArgumentParser()
+          parser.add_argument('--root', type=Path, default=Path('.'))
+          args = parser.parse_args()
+          root = args.root.resolve()
+          head = subprocess.check_output(['git','rev-parse','HEAD'], cwd=root, text=True).strip()
+          if head != BASE:
+              raise SystemExit(f'Expected {BASE}; got {head}. Refusing to modify a different baseline.')
+          files = {}
+          def edit(path, old, new):
+              if path not in files:
+                  files[path] = (root/path).read_text(encoding='utf-8')
+              s = files[path]
+              n = s.count(old)
+              if n != 1:
+                  raise SystemExit(f'{path}: expected one match, found {n}: {old[:100]!r}. No changes written.')
+              files[path] = s.replace(old,new,1)
+
+          codec = 'main/audio/audio_codec.cc'
+          edit(codec, '#include <cstring>', '#include <cstring>\n#include <algorithm>\n#include <nvs.h>')
+          edit(codec, '''    if (output_volume_ <= 0) {
+                  ESP_LOGW(TAG, "Output volume value (%d) is too small, setting to default (10)", output_volume_);
+                  output_volume_ = 10;
+              }''', '''    // Zero is a valid persisted mute setting. Reject corrupt/out-of-range values.
+              if (output_volume_ < 0 || output_volume_ > 100) output_volume_ = 30;
+              ESP_LOGI(TAG, "Buddy V4: restored output volume %d", output_volume_);''')
+          edit(codec, '''    output_volume_ = volume;
+              ESP_LOGI(TAG, "Set output volume to %d", output_volume_);
+
+              Settings settings("audio", true);
+              settings.SetInt("output_volume", output_volume_);''', '''    const int target = std::max(0, std::min(100, volume));
+              nvs_handle_t handle;
+              esp_err_t result = nvs_open("audio", NVS_READWRITE, &handle);
+              int32_t verified = -1;
+              if (result == ESP_OK) {
+                  result = nvs_set_i32(handle, "output_volume", target);
+                  if (result == ESP_OK) result = nvs_commit(handle);
+                  nvs_close(handle);
+              }
+              if (result == ESP_OK) {
+                  result = nvs_open("audio", NVS_READONLY, &handle);
+                  if (result == ESP_OK) {
+                      result = nvs_get_i32(handle, "output_volume", &verified);
+                      nvs_close(handle);
+                  }
+              }
+              if (result != ESP_OK || verified != target) {
+                  ESP_LOGE(TAG, "Buddy V4: volume save failed (%s), readback %ld", esp_err_to_name(result), static_cast<long>(verified));
+                  return;
+              }
+              output_volume_ = target;
+              ESP_LOGI(TAG, "Set output volume to %d; NVS verified", output_volume_);''')
+          # Keep the existing full-scale ceiling, but make lower settings more audible.
+          edit('main/audio/codecs/no_audio_codec.cc', 'int32_t volume_factor = (double(safe_volume) / 100.0) * 32768;', 'int32_t volume_factor = static_cast<int32_t>(std::sqrt(double(safe_volume) / 100.0) * 32768.0);')
+
+          header = 'main/audio/audio_service.h'
+          # Keep original compressed queue capacity to reserve SRAM for WakeNet9s.
+          edit(header, '    bool IsIdle();', '    bool IsIdle();\n    bool IsPlaybackDrained();')
+          edit(header, '    std::mutex audio_queue_mutex_;', '''    std::mutex audio_queue_mutex_;
+              // Accessed only with audio_queue_mutex_ held.
+              bool buddy_decoding_ = false;
+              bool buddy_writing_ = false;
+              std::chrono::steady_clock::time_point buddy_last_write_{};''')
+          service = 'main/audio/audio_service.cc'
+          edit(service, '''        audio_playback_queue_.pop_front();
+                  audio_queue_cv_.notify_all();''', '''        audio_playback_queue_.pop_front();
+                  buddy_writing_ = true;
+                  audio_queue_cv_.notify_all();''')
+          edit(service, '''        debug_statistics_.playback_count++;
+          #if CONFIG_USE_SERVER_AEC''', '''        debug_statistics_.playback_count++;
+                  {
+                      std::lock_guard<std::mutex> drain_lock(audio_queue_mutex_);
+                      buddy_writing_ = false;
+                      buddy_last_write_ = std::chrono::steady_clock::now();
+                  }
+                  audio_queue_cv_.notify_all();
+          #if CONFIG_USE_SERVER_AEC''')
+          edit(service, '''            audio_decode_queue_.pop_front();
+                      audio_queue_cv_.notify_all();''', '''            audio_decode_queue_.pop_front();
+                      buddy_decoding_ = true;
+                      audio_queue_cv_.notify_all();''')
+          edit(service, '            debug_statistics_.decode_count++;', '''            buddy_decoding_ = false;
+                      audio_queue_cv_.notify_all();
+                      debug_statistics_.decode_count++;''')
+          edit(service, 'bool AudioService::IsIdle() {', '''bool AudioService::IsPlaybackDrained() {
+              std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+              // The I2S DMA can still hold samples after the blocking write returns.
+              return audio_decode_queue_.empty() && audio_playback_queue_.empty() &&
+                     !buddy_decoding_ && !buddy_writing_ &&
+                     std::chrono::steady_clock::now() - buddy_last_write_ >= std::chrono::milliseconds(150);
+          }
+          bool AudioService::IsIdle() {''')
+
+          app = 'main/application.cc'
+          edit(app, '#define TAG "Application"', '''#define TAG "Application"
+          // These fields are written only on the application's main task.
+          namespace {
+              bool buddy_finish_pending = false;
+              bool buddy_finish_to_idle = false;
+              uint32_t buddy_finish_since = 0;
+          }''')
+          edit(app, '''            clock_ticks_++;
+                      // Keep manual BOOT and cloud speech endpoint detection unchanged.''', '''            clock_ticks_++;
+                      // Do not reopen the microphone while the final speech frames are queued.
+                      if (buddy_finish_pending) {
+                          if (GetDeviceState() != kDeviceStateSpeaking) {
+                              buddy_finish_pending = false;
+                          } else {
+                              const uint32_t elapsed = BuddyActivity::Now() - buddy_finish_since;
+                              const bool drained = elapsed >= 350U && audio_service_.IsPlaybackDrained();
+                              if (aborted_ || drained || elapsed >= 10000U) {
+                                  if (!drained && !aborted_) ESP_LOGW(TAG, "Buddy V4: speech drain deadline reached");
+                                  else ESP_LOGI(TAG, "Buddy V4: speech playback completed (drain=%d)", int(drained));
+                                  buddy_finish_pending = false;
+                                  SetDeviceState(buddy_finish_to_idle ? kDeviceStateIdle : kDeviceStateListening);
+                              }
+                          }
+                      }
+                      // Keep manual BOOT and cloud speech endpoint detection unchanged.''')
+          edit(app, '''            display->SetChatMessage("system", "");
+                      SetDeviceState(kDeviceStateIdle);
+                  });
+              });
+
+              protocol_->OnIncomingJson''', '''            display->SetChatMessage("system", "");
+                      if (GetDeviceState() == kDeviceStateSpeaking && !aborted_) {
+                          buddy_finish_pending = true;
+                          buddy_finish_to_idle = true;
+                          buddy_finish_since = BuddyActivity::Now();
+                      } else {
+                          buddy_finish_pending = false;
+                          SetDeviceState(kDeviceStateIdle);
+                      }
+                  });
+              });
+
+              protocol_->OnIncomingJson''')
+          edit(app, '''                    aborted_ = false;
+                              SetDeviceState(kDeviceStateSpeaking);''', '''                    buddy_finish_pending = false;
+                              aborted_ = false;
+                              SetDeviceState(kDeviceStateSpeaking);''')
+          edit(app, '''                        if (listening_mode_ == kListeningModeManualStop) {
+                                      SetDeviceState(kDeviceStateIdle);
+                                  } else {
+                                      SetDeviceState(kDeviceStateListening);
+                                  }''', '''                        const bool manual = listening_mode_ == kListeningModeManualStop;
+                                  if (aborted_) {
+                                      buddy_finish_pending = false;
+                                      SetDeviceState(manual ? kDeviceStateIdle : kDeviceStateListening);
+                                  } else {
+                                      if (!buddy_finish_pending) buddy_finish_to_idle = manual;
+                                      buddy_finish_pending = true;
+                                      buddy_finish_since = BuddyActivity::Now();
+                                  }''')
+          # Do not change BOOT, Wi-Fi provisioning, or cloud protocols.
+          mobile = 'main/boards/esp32c3-inmp441/buddy_mobile.h'
+          edit(mobile, '''        if (codec->output_volume()!=value) codec->SetOutputVolume(value);
+                  int actual=codec->output_volume();
+                  volume_result.store(actual==value?2:4);''', '''        codec->SetOutputVolume(value); // also write if already the requested value
+                  int actual=codec->output_volume();
+                  Settings stored("audio",false);
+                  int saved=stored.GetInt("output_volume",-1);
+                  volume_result.store(actual==value && saved==value?2:4);''')
+          edit(mobile, ''''Driver confirmed '+s.volume+'%':''', ''''Saved to device '+s.volume+'%':''')
+          edit(mobile, 'ESP_LOGI(TAG,"Mobile volume verified: requested %d, actual %d",value,actual);', 'ESP_LOGI(TAG,"Mobile volume: requested %d, actual %d, saved %d",value,actual,saved);')
+          edit(mobile, '"Smart Edition V3.5 trial; roaming %s"', '"Smart Edition V4.0 RC2 Hi ESP; roaming %s"')
+          # Source text may contain more version labels; preserve them if not present.
+          for path in files:
+              if path == mobile:
+                  files[path] = files[path].replace('Smart Edition V3.5', 'Smart Edition V4.0 RC2 Hi ESP')
+          for path, content in files.items():
+              (root/path).write_text(content, encoding='utf-8', newline='\n')
+              print('Patched', path)
+          subprocess.run(['git','diff','--check'], cwd=root, check=True)
+          print('V4.0 RC2 Hi ESP patch applied. Compile and run acceptance tests before release.')
+          BUDDY_PATCH_PY
+      - name: Enable offline Hi ESP wake word
+        shell: bash
+        run: |
+          python - <<'PY_WAKE'
+          import json
+          from pathlib import Path
+          p = Path('main/boards/esp32c3-inmp441/config.json')
+          cfg = json.loads(p.read_text())
+          build = next(b for b in cfg['builds'] if b['name'] == 'esp32c3-inmp441')
+          options = build['sdkconfig_append']
+          assert 'CONFIG_WAKE_WORD_DISABLED=y' in options, options
+          desired = {
+              'CONFIG_WAKE_WORD_DISABLED': 'n',
+              'CONFIG_USE_ESP_WAKE_WORD': 'y',
+              'CONFIG_SR_WN_WN9S_NIHAOXIAOZHI': 'n',
+              'CONFIG_SR_WN_WN9S_HIESP': 'y',
+              'CONFIG_FLASH_DEFAULT_ASSETS': 'y',
+              'CONFIG_FLASH_NONE_ASSETS': 'n',
+              'CONFIG_FLASH_CUSTOM_ASSETS': 'n',
+          }
+          build['sdkconfig_append'] = [x for x in options if x.split('=',1)[0] not in desired] + [f'{k}={v}' for k,v in desired.items()]
+          p.write_text(json.dumps(cfg, indent=2)+'\n')
+          defaults = Path('sdkconfig.defaults.esp32c3')
+          text = defaults.read_text()
+          assert 'CONFIG_SR_WN_WN9S_NIHAOXIAOZHI=y' in text
+          defaults.write_text(text.replace('CONFIG_SR_WN_WN9S_NIHAOXIAOZHI=y', 'CONFIG_SR_WN_WN9S_HIESP=y'))
+          PY_WAKE
+          git diff --check
+          git diff --binary > buddy-v4-source.patch
+      - name: Build ESP32-C3 only
+        shell: bash
+        run: |
+          source "$IDF_PATH/export.sh"
+          python scripts/release.py esp32c3-inmp441 --name esp32c3-inmp441
+          test -s build/merged-binary.bin
+          grep -qx 'CONFIG_USE_ESP_WAKE_WORD=y' sdkconfig
+          grep -qx 'CONFIG_SR_WN_WN9S_HIESP=y' sdkconfig
+          grep -qx 'CONFIG_FLASH_DEFAULT_ASSETS=y' sdkconfig
+          if grep -qx 'CONFIG_SR_WN_WN9S_NIHAOXIAOZHI=y' sdkconfig; then exit 1; fi
+          test -s build/generated_assets.bin
+          python - <<'PY_VERIFY'
+          from pathlib import Path
+          data = Path('build/generated_assets.bin').read_bytes()
+          assert b'wn9s_hiesp' in data, 'Hi ESP model name not found in generated assets'
+          assert len(data) <= 0x180000, 'Assets exceed existing 4MB partition layout'
+          merged = Path('build/merged-binary.bin').read_bytes()
+          assert len(merged) <= 0x400000, 'Merged firmware exceeds 4MB flash'
+          assert merged[0x280000:0x280000+len(data)] == data, 'Merged image does not contain expected assets at 0x280000'
+          PY_VERIFY
+          mkdir -p buddy-output
+          cp build/merged-binary.bin buddy-output/merged-binary.bin
+          cp buddy-v4-source.patch buddy-output/
+          cp sdkconfig buddy-output/sdkconfig.txt
+          cp build/generated_assets.bin buddy-output/assets.bin
+          if [ -f build/flasher_args.json ]; then
+            cp build/flasher_args.json buddy-output/
+            python - <<'PY_FLASH'
+          import json, pathlib, shutil
+          b = pathlib.Path('build')
+          j = json.loads((b/'flasher_args.json').read_text())
+          for addr, filename in j.get('flash_files', {}).items():
+              if int(addr, 0) == 0x10000 and (b/filename).is_file():
+                  shutil.copyfile(b/filename, 'buddy-output/factory-app.bin')
+          PY_FLASH
+          fi
+          (cd buddy-output && sha256sum *.bin > SHA256SUMS.txt)
+      - name: Upload firmware and source patch
+        uses: actions/upload-artifact@v4
+        with:
+          name: AI-Desk-Buddy-V4-RC2-HiESP-ESP32C3
+          path: buddy-output/
+          if-no-files-found: error
