@@ -312,6 +312,7 @@ public:
                     DISPLAY_MIRROR_Y
                 );
 
+                BuddyMobile::RegisterOled(panel_io);
                 break;
             }
 
